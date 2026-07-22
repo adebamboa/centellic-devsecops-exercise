@@ -1,0 +1,173 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# Centellic AKS Platform — DevSecOps Validation Pipeline
+# Runs fully offline (no Azure subscription required for the validate stage).
+# Deploy stage requires a configured Azure service connection (see docs below).
+# ─────────────────────────────────────────────────────────────────────────────
+
+trigger:
+  branches:
+    include:
+      - main
+      - feature/*
+  paths:
+    include:
+      - terraform/**
+
+pr:
+  branches:
+    include:
+      - main
+
+variables:
+  TF_VERSION: "1.8.4"
+  TF_WORKING_DIR: "terraform"
+  CHECKOV_VERSION: "3.2.0"
+  TRIVY_VERSION: "0.51.4"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# STAGE 1 — Terraform Format & Validation (fully offline)
+# ─────────────────────────────────────────────────────────────────────────────
+stages:
+  - stage: Validate
+    displayName: "Terraform Validate (offline)"
+    jobs:
+      - job: TerraformValidate
+        displayName: "fmt + init + validate"
+        pool:
+          vmImage: "ubuntu-latest"
+        steps:
+          - task: TerraformInstaller@1
+            displayName: "Install Terraform $(TF_VERSION)"
+            inputs:
+              terraformVersion: $(TF_VERSION)
+
+          - script: |
+              terraform fmt -check -recursive
+            displayName: "terraform fmt check"
+            workingDirectory: $(TF_WORKING_DIR)
+
+          - script: |
+              terraform init -backend=false
+            displayName: "terraform init (no backend)"
+            workingDirectory: $(TF_WORKING_DIR)
+
+          - script: |
+              terraform validate
+            displayName: "terraform validate"
+            workingDirectory: $(TF_WORKING_DIR)
+
+# ─────────────────────────────────────────────────────────────────────────────
+# STAGE 2 — IaC Security Scanning
+# Tools: Checkov (Bridgecrew) + Trivy (Aqua Security)
+# Both run offline against local Terraform files.
+# ─────────────────────────────────────────────────────────────────────────────
+  - stage: SecurityScan
+    displayName: "IaC Security Scanning"
+    dependsOn: Validate
+    jobs:
+      - job: Checkov
+        displayName: "Checkov scan"
+        pool:
+          vmImage: "ubuntu-latest"
+        steps:
+          - script: |
+              pip install checkov==$(CHECKOV_VERSION) --quiet
+            displayName: "Install Checkov"
+
+          - script: |
+              checkov \
+                --directory $(TF_WORKING_DIR) \
+                --framework terraform \
+                --output cli \
+                --output sarif \
+                --output-file-path . \
+                --soft-fail-on MEDIUM \
+                --hard-fail-on HIGH,CRITICAL
+            displayName: "Run Checkov"
+            workingDirectory: $(System.DefaultWorkingDirectory)
+
+          - task: PublishBuildArtifacts@1
+            displayName: "Publish Checkov SARIF report"
+            condition: always()
+            inputs:
+              pathToPublish: "results.sarif"
+              artifactName: "checkov-sarif"
+
+      - job: Trivy
+        displayName: "Trivy IaC scan"
+        pool:
+          vmImage: "ubuntu-latest"
+        steps:
+          - script: |
+              curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh \
+                | sh -s -- -b /usr/local/bin v$(TRIVY_VERSION)
+            displayName: "Install Trivy"
+
+          - script: |
+              trivy config \
+                --severity HIGH,CRITICAL \
+                --exit-code 1 \
+                --format sarif \
+                --output trivy-results.sarif \
+                $(TF_WORKING_DIR)
+            displayName: "Run Trivy config scan"
+
+          - task: PublishBuildArtifacts@1
+            displayName: "Publish Trivy SARIF report"
+            condition: always()
+            inputs:
+              pathToPublish: "trivy-results.sarif"
+              artifactName: "trivy-sarif"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# STAGE 3 — Terraform Plan (requires Azure service connection)
+#
+# Authentication approach:
+#   Service connection type : Azure Resource Manager
+#   Auth method             : Workload Identity Federation (OIDC) — no client secret
+#   Service principal scope : Subscription Contributor scoped to target subscription
+#                             + Key Vault Secrets Officer on the KV resource group
+#   Provider configuration  : ARM_USE_OIDC=true; client_id/tenant_id/subscription_id
+#                             supplied via pipeline variables (not hardcoded)
+#
+# To enable this stage, create a service connection named "azure-centellic-dev"
+# in Project Settings → Service Connections, then remove the condition below.
+# ─────────────────────────────────────────────────────────────────────────────
+  - stage: Plan
+    displayName: "Terraform Plan (Azure)"
+    dependsOn: SecurityScan
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    jobs:
+      - job: TerraformPlan
+        displayName: "terraform plan"
+        pool:
+          vmImage: "ubuntu-latest"
+        steps:
+          - task: TerraformInstaller@1
+            displayName: "Install Terraform $(TF_VERSION)"
+            inputs:
+              terraformVersion: $(TF_VERSION)
+
+          - task: TerraformTaskV4@4
+            displayName: "terraform init (remote backend)"
+            inputs:
+              provider: "azurerm"
+              command: "init"
+              workingDirectory: $(TF_WORKING_DIR)
+              backendServiceArm: "azure-centellic-dev"        # Service connection name
+              backendAzureRmResourceGroupName: "rg-tfstate"
+              backendAzureRmStorageAccountName: "stcenltfstate"
+              backendAzureRmContainerName: "tfstate"
+              backendAzureRmKey: "centellic-aks.tfstate"
+
+          - task: TerraformTaskV4@4
+            displayName: "terraform plan"
+            inputs:
+              provider: "azurerm"
+              command: "plan"
+              workingDirectory: $(TF_WORKING_DIR)
+              environmentServiceNameAzureRM: "azure-centellic-dev"
+            env:
+              TF_VAR_admin_password: $(TF_VAR_ADMIN_PASSWORD)         # Pipeline secret variable
+              TF_VAR_acr_admin_password: $(TF_VAR_ACR_ADMIN_PASSWORD) # Pipeline secret variable
+              TF_VAR_storage_account_key: $(TF_VAR_STORAGE_KEY)       # Pipeline secret variable

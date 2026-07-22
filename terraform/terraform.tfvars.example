@@ -1,0 +1,21 @@
+environment         = "dev"
+location            = "uksouth"
+resource_group_name = "rg-centellic-aks-dev"
+cluster_name        = "aks-centellic-dev"
+node_count          = 2
+node_vm_size        = "Standard_D2s_v3"
+admin_username      = "azureuser"
+
+# Do not commit real secrets. Supply via pipeline secret variables or Key Vault references.
+# admin_password      = ""   # Set via TF_VAR_admin_password environment variable
+# acr_admin_password  = ""   # Set via TF_VAR_acr_admin_password environment variable
+# storage_account_key = ""   # Set via TF_VAR_storage_account_key environment variable
+
+# Restrict AKS API server to your VPN/office egress IP(s)
+authorized_ip_ranges = ["10.0.0.0/8"]
+
+tags = {
+  project     = "centellic-platform"
+  environment = "dev"
+  managed_by  = "terraform"
+}
